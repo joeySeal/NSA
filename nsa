@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# nsa [TARGET ...]      the terminal UI
+# nsa check [NAME ...]  the network check only (no Python packages needed)
+dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+if [ "${1:-}" = check ]; then
+    shift
+    exec bash "$dir/netcheck.sh" "$@"
+fi
+python=$dir/env/bin/python
+[ -x "$python" ] || python=python3
+exec "$python" "$dir/scanner.py" "$@"

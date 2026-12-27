@@ -10,6 +10,7 @@ import glob
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import threading
 import npyscreen
 
 SCAN_DIR = 'scans'
+CHECK_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'netcheck.sh')
 
 
 class ScanError(Exception):
@@ -87,13 +89,21 @@ class NSAApp(npyscreen.NPSAppManaged):
         self.main_form = self.addForm("MAIN", MainForm, name="Network Survey Assistant")
         self.diff_form = self.addForm("DIFF", DiffForm, name="Diff")
         self.live_form = self.addForm("LIVE", LiveForm, name="Live Monitor")
+        self.check_form = self.addForm("CHECK", CheckForm, name="Network Check")
 
 
 class MainForm(npyscreen.Form):
     def create(self):
         self.target = self.add(npyscreen.TitleText, name="Target", value=' '.join(sys.argv[1:]))
+        self.add(npyscreen.ButtonPress, name='Network Check', when_pressed_function=self.switch_to_check)
+
+    def switch_to_check(self):
+        self.parentApp.switchForm('CHECK')
 
     def afterEditing(self):
+        # The Network Check button has already chosen the next form; only OK starts a scan.
+        if self.parentApp.NEXT_ACTIVE_FORM != 'MAIN':
+            return
         self.parentApp.datastore.target = self.target.value.strip()
         self.parentApp.datastore.discovered_hosts = []
         if self.parentApp.scan_form:
@@ -272,6 +282,80 @@ class LiveForm(npyscreen.Form):
             self.monitor.stop()
             self.monitor = None
         self.parentApp.switchForm('SCAN')
+
+
+class NetworkCheck(threading.Thread):
+    """Runs netcheck.sh in the background and collects its output line by line."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self._lock = threading.Lock()
+        self._lines = []
+        self._done = False
+        # Own process group, so stop() also ends the ping or dig that is running.
+        self._proc = subprocess.Popen(
+            ['bash', CHECK_SCRIPT], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+    def run(self):
+        with self._proc.stdout:
+            for line in self._proc.stdout:
+                with self._lock:
+                    self._lines.append(line.rstrip())
+        self._proc.wait()
+        with self._lock:
+            self._done = True
+
+    def stop(self):
+        if self._proc.poll() is None:
+            try:
+                os.killpg(self._proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def snapshot(self):
+        with self._lock:
+            return list(self._lines), self._done
+
+
+class CheckForm(npyscreen.Form):
+    def create(self):
+        self.keypress_timeout = 5  # see LiveForm
+        self.check = None
+        self.wg_status = self.add(npyscreen.FixedText, value="", editable=False)
+        self.add(npyscreen.ButtonPress, name='Run Again', when_pressed_function=self.start)
+        self.wg_output = self.add(npyscreen.Pager, values=[])
+
+    def beforeEditing(self):
+        self.start()
+
+    def start(self):
+        self.stop()
+        self.wg_status.value = "Checking this machine's network..."
+        self.wg_output.values = []
+        self.wg_output.start_display_at = 0
+        self.check = NetworkCheck()
+        self.check.start()
+        self.display()
+
+    def stop(self):
+        if self.check:
+            self.check.stop()
+            self.check = None
+
+    def while_waiting(self):
+        if not self.check:
+            return
+        lines, done = self.check.snapshot()
+        self.wg_output.values = lines
+        if done:
+            self.wg_status.value = lines[-1] if lines else "The check gave no output."
+            self.check = None
+        self.display()
+
+    def afterEditing(self):
+        self.stop()
+        self.parentApp.switchForm('MAIN')
 
 
 def main():
